@@ -3,6 +3,7 @@ import re
 import hashlib
 import threading
 import queue
+import shutil
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional
 import tkinter as tk
@@ -10,12 +11,14 @@ from tkinter import filedialog, ttk, scrolledtext
 
 try:
     from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CsError
+    from keystone import Ks, KS_ARCH_X86, KS_MODE_64, KsError
 except ImportError as ex_import:
     import tkinter.messagebox as mb
 
     error_root = tk.Tk()
     error_root.withdraw()
-    mb.showerror("Dependency Error", f"Capstone library missing: {ex_import}\nPlease run: pip install capstone")
+    mb.showerror("Dependency Error",
+                 f"Missing libraries: {ex_import}\nPlease run: pip install capstone keystone-engine")
     sys.exit(1)
 
 
@@ -122,10 +125,10 @@ class BinaryAnalyzer:
 class ProDisassemblerGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Pro Hex Analyzer & String Extractor")
-        self.root.geometry("1000x750")
+        self.root.title("Pro Hex Analyzer & Binary Patcher")
+        self.root.geometry("1100x800")
         self.root.configure(bg="#1E1E1E")
-        self.root.minsize(800, 600)
+        self.root.minsize(900, 650)
 
         self.target_path: Optional[Path] = None
         self.save_dir = Path(__file__).parent / "Saved_Analyses"
@@ -134,7 +137,10 @@ class ProDisassemblerGUI:
         self.task_queue: queue.Queue = queue.Queue()
         self.is_processing = False
 
+        self.search_targets: Dict[str, scrolledtext.ScrolledText] = {}
+
         self._setup_ui()
+        self.root.bind("<Control-f>", self._toggle_search)
         self.root.after(100, self._poll_queue)
 
     def _setup_ui(self):
@@ -188,26 +194,123 @@ class ProDisassemblerGUI:
 
         self.tab_asm = ttk.Frame(self.notebook, padding=5)
         self.notebook.add(self.tab_asm, text="Assembly Preview")
-
         self.asm_text = scrolledtext.ScrolledText(self.tab_asm, bg=bg_panel, fg=text_color, font=("Consolas", 10),
                                                   wrap="none", relief="flat")
         self.asm_text.pack(fill="both", expand=True)
+        self.search_targets[str(self.tab_asm)] = self.asm_text
 
         self.tab_strings = ttk.Frame(self.notebook, padding=5)
         self.notebook.add(self.tab_strings, text="Extracted Strings")
-
         self.str_text = scrolledtext.ScrolledText(self.tab_strings, bg=bg_panel, fg="#CE9178", font=("Consolas", 10),
                                                   wrap="none", relief="flat")
         self.str_text.pack(fill="both", expand=True)
+        self.search_targets[str(self.tab_strings)] = self.str_text
 
+        self._setup_patcher_tab()
+        self._setup_search_bar()
         self._setup_syntax_tags()
 
-        self.status_var = tk.StringVar(value="Status: Idle")
+        self.status_var = tk.StringVar(value="Status: Idle | Press Ctrl+F to Search")
         status_label = ttk.Label(self.root, textvariable=self.status_var, font=("Segoe UI", 9, "italic"),
                                  foreground="#4EC9B0")
         status_label.pack(fill="x", padx=15, pady=5)
 
+    def _setup_patcher_tab(self):
+        self.tab_patcher = ttk.Frame(self.notebook, padding=15)
+        self.notebook.add(self.tab_patcher, text="Binary Patcher")
+
+        ttk.Label(self.tab_patcher, text="Address / Offset (Hex):", font=("Segoe UI", 10, "bold")).grid(row=0, column=0,
+                                                                                                        sticky="w",
+                                                                                                        pady=(0, 5))
+        self.patch_addr_var = tk.StringVar(value="0x1000")
+        addr_entry = tk.Entry(self.tab_patcher, textvariable=self.patch_addr_var, bg="#252526", fg="#D4D4D4",
+                              font=("Consolas", 11), relief="flat")
+        addr_entry.grid(row=0, column=1, sticky="ew", padx=10, pady=(0, 5), ipady=4)
+
+        ttk.Label(self.tab_patcher, text="New Assembly Instruction:", font=("Segoe UI", 10, "bold")).grid(row=1,
+                                                                                                          column=0,
+                                                                                                          sticky="w",
+                                                                                                          pady=5)
+        self.patch_inst_var = tk.StringVar(value="nop")
+        inst_entry = tk.Entry(self.tab_patcher, textvariable=self.patch_inst_var, bg="#252526", fg="#D4D4D4",
+                              font=("Consolas", 11), relief="flat")
+        inst_entry.grid(row=1, column=1, sticky="ew", padx=10, pady=5, ipady=4)
+
+        self.btn_patch = ttk.Button(self.tab_patcher, text="COMPILE & PATCH BINARY", command=self._apply_patch,
+                                    state="disabled")
+        self.btn_patch.grid(row=2, column=1, sticky="w", padx=10, pady=15, ipady=4)
+
+        self.patch_log = tk.Text(self.tab_patcher, bg="#252526", fg="#6A9955", font=("Consolas", 10), relief="flat",
+                                 height=10)
+        self.patch_log.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=10)
+        self.patch_log.config(state="disabled")
+
+        self.tab_patcher.columnconfigure(1, weight=1)
+        self.tab_patcher.rowconfigure(3, weight=1)
+
+    def _setup_search_bar(self):
+        self.search_frame = ttk.Frame(self.root, padding=5)
+
+        ttk.Label(self.search_frame, text="Search:").pack(side="left", padx=5)
+        self.search_var = tk.StringVar()
+        self.search_entry = tk.Entry(self.search_frame, textvariable=self.search_var, bg="#252526", fg="#D4D4D4",
+                                     font=("Consolas", 10), relief="flat")
+        self.search_entry.pack(side="left", fill="x", expand=True, padx=5, ipady=3)
+        self.search_entry.bind("<Return>", lambda e: self._execute_search())
+
+        ttk.Button(self.search_frame, text="FIND", command=self._execute_search).pack(side="left", padx=5)
+        ttk.Button(self.search_frame, text="CLEAR", command=self._clear_search).pack(side="left", padx=5)
+
+    def _toggle_search(self, event=None):
+        if self.search_frame.winfo_ismapped():
+            self.search_frame.pack_forget()
+            self._clear_search()
+        else:
+            self.search_frame.pack(fill="x", padx=15, pady=(0, 5), before=self.status_var.master.winfo_children()[-1])
+            self.search_entry.focus()
+
+    def _execute_search(self):
+        query = self.search_var.get()
+        current_tab_id = self.notebook.select()
+        target_widget = self.search_targets.get(current_tab_id)
+
+        if not target_widget or not query:
+            return
+
+        target_widget.tag_remove("search_highlight", "1.0", "end")
+
+        pos = "1.0"
+        first_match = None
+        match_count = 0
+
+        while True:
+            pos = target_widget.search(query, pos, stopindex="end", nocase=True)
+            if not pos:
+                break
+            if not first_match:
+                first_match = pos
+
+            end_pos = f"{pos}+{len(query)}c"
+            target_widget.tag_add("search_highlight", pos, end_pos)
+            pos = end_pos
+            match_count += 1
+
+        if first_match:
+            target_widget.see(first_match)
+            self.status_var.set(f"Search: Found {match_count} matches.")
+        else:
+            self.status_var.set("Search: No matches found.")
+
+    def _clear_search(self):
+        self.search_var.set("")
+        for widget in self.search_targets.values():
+            widget.tag_remove("search_highlight", "1.0", "end")
+        self.status_var.set("Search cleared.")
+
     def _setup_syntax_tags(self):
+        for widget in self.search_targets.values():
+            widget.tag_config("search_highlight", background="#007ACC", foreground="white")
+
         self.asm_text.tag_config("address", foreground="#569CD6")
         self.asm_text.tag_config("mnemonic", foreground="#C586C0")
         self.asm_text.tag_config("operand", foreground="#CE9178")
@@ -219,10 +322,12 @@ class ProDisassemblerGUI:
         self.str_text.tag_config("info", foreground="#6A9955")
 
     @staticmethod
-    def _update_text_widget(widget: tk.Text, content: str):
+    def _update_text_widget(widget: tk.Text, content: str, append: bool = False):
         widget.config(state="normal")
-        widget.delete("1.0", "end")
+        if not append:
+            widget.delete("1.0", "end")
         widget.insert("end", content)
+        widget.see("end")
         widget.config(state="disabled")
 
     def _browse_file(self):
@@ -233,10 +338,12 @@ class ProDisassemblerGUI:
             self.target_path = Path(selected)
             self.path_var.set(str(self.target_path))
             self.btn_start.config(state="normal")
+            self.btn_patch.config(state="normal")
 
             size_kb = self.target_path.stat().st_size / 1024
             self.status_var.set(f"Target selected: {self.target_path.name} ({size_kb:.2f} KB)")
             self._update_text_widget(self.info_text, f"Target Validated: {self.target_path}\nReady to analyze.")
+            self._update_text_widget(self.patch_log, f"Target loaded for patching: {self.target_path.name}\n")
 
     def _start_analysis(self):
         if not self.target_path or self.is_processing:
@@ -258,6 +365,50 @@ class ProDisassemblerGUI:
                                  "Executing Analysis Pipeline:\n- Generating MD5 Hash\n- Extracting ASCII Data\n- Running Capstone Disassembler\n\nPlease wait...")
 
         threading.Thread(target=self._worker_thread, daemon=True).start()
+
+    def _apply_patch(self):
+        if not self.target_path:
+            return
+
+        addr_str = self.patch_addr_var.get().strip()
+        asm_code = self.patch_inst_var.get().strip()
+
+        try:
+            offset = int(addr_str, 16)
+
+            ks = Ks(KS_ARCH_X86, KS_MODE_64)
+            encoding, count = ks.asm(asm_code)
+
+            if not encoding:
+                raise RuntimeError("Keystone failed to encode instruction.")
+
+            patch_bytes = bytes(encoding)
+            hex_representation = " ".join([f"{b:02x}" for b in patch_bytes])
+
+            patched_filename = f"{self.target_path.stem}_patched{self.target_path.suffix}"
+            out_path = self.save_dir / patched_filename
+
+            shutil.copy2(self.target_path, out_path)
+
+            with open(out_path, "r+b") as f:
+                f.seek(offset)
+                f.write(patch_bytes)
+
+            log_msg = (f"\n[SUCCESS] Patch Applied Successfully!\n"
+                       f"-> Target Offset : {hex(offset)}\n"
+                       f"-> Instruction   : {asm_code}\n"
+                       f"-> Compiled Hex  : {hex_representation}\n"
+                       f"-> Saved To      : {out_path}\n")
+            self._update_text_widget(self.patch_log, log_msg, append=True)
+            self.status_var.set(f"Binary patched and saved as {patched_filename}")
+
+        except ValueError:
+            self._update_text_widget(self.patch_log, "\n[ERROR] Invalid address format. Use Hex (e.g., 0x1000)\n",
+                                     append=True)
+        except KsError as ex_ks:
+            self._update_text_widget(self.patch_log, f"\n[ERROR] Assembly compilation failed: {ex_ks}\n", append=True)
+        except Exception as ex_gen:
+            self._update_text_widget(self.patch_log, f"\n[ERROR] Patch operation failed: {ex_gen}\n", append=True)
 
     def _worker_thread(self):
         try:
